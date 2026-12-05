@@ -1,13 +1,12 @@
 use super::{
-    AvatarKind, Pose,
-    paint::Portrait,
-    tracking::{EyeFilter, HeadFilter},
+    AvatarFrame, AvatarKind,
+    animator::{Animator, CANVAS_HEIGHT},
+    face::{FaceContours, FaceObservation},
 };
 use crate::NativeCameraFrame;
 use anyhow::{Context, anyhow};
 use cidre::{arc, cf, cm, cv, ns, vn, vt};
 use objc::{msg_send, sel, sel_impl};
-use std::time::Instant;
 
 unsafe extern "C" {
     fn CVPixelBufferGetBaseAddress(buffer: &cv::PixelBuf) -> *mut u8;
@@ -18,11 +17,12 @@ struct Job {
     frame: NativeCameraFrame,
     kind: AvatarKind,
     split: bool,
+    ffmpeg: bool,
 }
 
 pub(crate) struct AvatarWorker {
     input: flume::Sender<Job>,
-    output: flume::Receiver<anyhow::Result<NativeCameraFrame>>,
+    output: flume::Receiver<anyhow::Result<AvatarFrame>>,
 }
 
 impl AvatarWorker {
@@ -51,8 +51,16 @@ impl AvatarWorker {
         frame: NativeCameraFrame,
         kind: AvatarKind,
         split: bool,
-    ) -> anyhow::Result<NativeCameraFrame> {
-        self.input.send_async(Job { frame, kind, split }).await?;
+        ffmpeg: bool,
+    ) -> anyhow::Result<AvatarFrame> {
+        self.input
+            .send_async(Job {
+                frame,
+                kind,
+                split,
+                ffmpeg,
+            })
+            .await?;
         self.output.recv_async().await?
     }
 }
@@ -66,19 +74,21 @@ impl Drop for Request {
     }
 }
 
+impl Request {
+    fn new(name: &str) -> anyhow::Result<Self> {
+        let class = objc::runtime::Class::get(name).context("Face tracking is unavailable")?;
+        let raw: *mut objc::runtime::Object = unsafe { msg_send![class, new] };
+        anyhow::ensure!(!raw.is_null(), "Cannot initialize face tracking");
+        Ok(Self(raw))
+    }
+
+    fn as_request(&self) -> &vn::Request {
+        unsafe { &*self.0.cast::<vn::Request>() }
+    }
+}
+
 struct Renderer {
-    portrait: Portrait,
-    pose: Pose,
-    target: Pose,
-    start: Instant,
-    last_tracking: Option<f64>,
-    last_frame: Option<(Instant, f64)>,
-    frame_clock: f64,
-    head_filter: HeadFilter,
-    eyes: [EyeFilter; 2],
-    neutral_mouth_width: Option<f64>,
-    last_face: Option<Instant>,
-    tracking_active: bool,
+    animator: Animator,
     handler: arc::R<vn::SequenceRequestHandler>,
     transfer: arc::R<vt::PixelTransferSession>,
 }
@@ -88,36 +98,26 @@ impl Renderer {
         let mut transfer = vt::PixelTransferSession::new().map_err(|e| anyhow!("{e:?}"))?;
         transfer.set_realtime(true).map_err(|e| anyhow!("{e:?}"))?;
         Ok(Self {
-            portrait: Portrait::new(),
-            pose: Pose::default(),
-            target: Pose::default(),
-            start: Instant::now(),
-            last_tracking: None,
-            last_frame: None,
-            frame_clock: 0.,
-            head_filter: HeadFilter::default(),
-            eyes: [EyeFilter::default(), EyeFilter::default()],
-            neutral_mouth_width: None,
-            last_face: None,
-            tracking_active: false,
+            animator: Animator::new(),
             handler: vn::SequenceRequestHandler::new(),
             transfer,
         })
     }
 
-    fn track(&mut self, pixel: &cv::PixelBuf) -> anyhow::Result<Option<Pose>> {
-        let class = objc::runtime::Class::get("VNDetectFaceLandmarksRequest")
-            .context("Face tracking is unavailable")?;
-        let raw: *mut objc::runtime::Object = unsafe { msg_send![class, new] };
-        anyhow::ensure!(!raw.is_null(), "Cannot initialize face tracking");
-        let request = Request(raw);
-        let requests =
-            ns::Array::<vn::Request>::from_slice(&[unsafe { &*request.0.cast::<vn::Request>() }]);
+    fn track(&mut self, pixel: &cv::PixelBuf) -> anyhow::Result<Option<FaceObservation>> {
+        // A landmarks request on its own reports yaw and roll as 0 and no
+        // pitch; running face rectangles in the same pass supplies the angles.
+        let rectangles = Request::new("VNDetectFaceRectanglesRequest")?;
+        let landmarks = Request::new("VNDetectFaceLandmarksRequest")?;
+        let requests = ns::Array::<vn::Request>::from_slice(&[
+            rectangles.as_request(),
+            landmarks.as_request(),
+        ]);
         self.handler
             .perform_on_cv_pixel_buf(&requests, pixel)
             .map_err(|e| anyhow!("Face tracking failed: {e:?}"))?;
         let results: *const ns::Array<vn::FaceObservation> =
-            unsafe { msg_send![request.0, results] };
+            unsafe { msg_send![landmarks.0, results] };
         let Some(results) = (unsafe { results.as_ref() }) else {
             return Ok(None);
         };
@@ -128,208 +128,55 @@ impl Renderer {
         }) else {
             return Ok(None);
         };
-        let Some(landmarks) = face.landmarks() else {
+        let Some(regions) = face.landmarks() else {
             return Ok(None);
         };
         let bounds = face.bounding_box().size;
         let aspect =
             bounds.width * pixel.width() as f64 / (bounds.height * pixel.height() as f64).max(1.);
-        let left_eye = landmarks.left_eye();
-        let right_eye = landmarks.right_eye();
-        let axis = left_eye
-            .as_ref()
-            .zip(right_eye.as_ref())
-            .and_then(|(left, right)| {
-                let center = |region: &vn::FaceLandmarkRegion2d| {
-                    let points = region.normalized_points();
-                    let (x, y) = points.iter().fold((0., 0.), |(x, y), point| {
-                        (x + point.x * aspect, y + point.y)
-                    });
-                    [
-                        x / points.len().max(1) as f64,
-                        y / points.len().max(1) as f64,
-                    ]
-                };
-                let left = center(left);
-                let right = center(right);
-                let dx = right[0] - left[0];
-                let dy = right[1] - left[1];
-                let length = dx.hypot(dy);
-                (length > 0.05).then(|| ([dx / length, dy / length], length))
-            });
-        let (horizontal, eye_distance) = axis.unwrap_or(([1., 0.], 0.));
-        let shape = |region: Option<arc::R<vn::FaceLandmarkRegion2d>>| {
-            let region = region?;
-            let points = region.normalized_points();
-            if points.len() < 3 {
-                return None;
-            }
-            let (mut left, mut right, mut bottom, mut top) = (
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-            );
-            let project = |point: &cidre::cg::Point| {
-                let x = point.x * aspect;
-                let y = point.y;
-                [
-                    x * horizontal[0] + y * horizontal[1],
-                    y * horizontal[0] - x * horizontal[1],
-                ]
-            };
-            let mut previous = project(points.last()?);
-            let mut area = 0.;
-            for point in points {
-                let [x, y] = project(point);
-                left = left.min(x);
-                right = right.max(x);
-                bottom = bottom.min(y);
-                top = top.max(y);
-                area += previous[0] * y - previous[1] * x;
-                previous = [x, y];
-            }
-            Some((right - left, top - bottom, area.abs() * 0.5))
+        let contour = |region: Option<arc::R<vn::FaceLandmarkRegion2d>>| {
+            region.map_or_else(Vec::new, |region| {
+                region
+                    .normalized_points()
+                    .iter()
+                    .map(|point| [point.x * aspect, point.y])
+                    .collect()
+            })
         };
-        let eye_ratio = |region| {
-            shape(region)
-                .filter(|(width, _, _)| *width > 0.001)
-                .map(|(width, height, _)| (height / width) as f32)
-        };
-        let [left_filter, right_filter] = &mut self.eyes;
-        let left_eye = left_filter.update(eye_ratio(left_eye), self.frame_clock);
-        let right_eye = right_filter.update(eye_ratio(right_eye), self.frame_clock);
-        let outer_width = shape(landmarks.outer_lips()).map(|(width, _, _)| width);
-        let mouth_opening = outer_width.zip(shape(landmarks.inner_lips())).map_or(
-            0.,
-            |(outer, (width, height, area))| {
-                let gap = 0.6 * height + 0.4 * area / width.max(0.001);
-                ((gap / outer.max(0.001) - 0.032) / 0.37).clamp(0., 1.)
-            },
-        );
-        let mouth_width = outer_width
-            .filter(|_| eye_distance > 0.05)
-            .map(|width| width / eye_distance)
-            .filter(|ratio| (0.32..=1.40).contains(ratio))
-            .map_or(0., |ratio| {
-                if mouth_opening < 0.08 {
-                    let neutral = self.neutral_mouth_width.get_or_insert(ratio);
-                    *neutral += (ratio - *neutral) * 0.045;
-                }
-                let neutral = self.neutral_mouth_width.unwrap_or(0.76);
-                ((ratio / neutral - 1.) / 0.30).clamp(-1., 1.)
-            });
-        Ok(Some(Pose {
-            yaw: face
-                .yaw()
-                .map_or(self.target.yaw, |v| v.as_f64() as f32 / 0.70),
-            pitch: face
-                .pitch()
-                .map_or(self.target.pitch, |v| v.as_f64() as f32 / 0.52),
-            roll: face.roll().map_or(self.target.roll, |v| -v.as_f64() as f32),
-            left_eye,
-            right_eye,
-            mouth: mouth_opening as f32,
-            mouth_width: mouth_width as f32,
-            smile: 0.,
+        let left_eye = contour(regions.left_eye());
+        let right_eye = contour(regions.right_eye());
+        let outer_lips = contour(regions.outer_lips());
+        let inner_lips = contour(regions.inner_lips());
+        Ok(Some(FaceObservation {
+            yaw: face.yaw().map(|v| v.as_f64() as f32),
+            pitch: face.pitch().map(|v| v.as_f64() as f32),
+            roll: face.roll().map(|v| v.as_f64() as f32),
+            ..FaceContours {
+                left_eye: &left_eye,
+                right_eye: &right_eye,
+                outer_lips: &outer_lips,
+                inner_lips: &inner_lips,
+            }
+            .measure()
         }))
     }
 
-    fn render(&mut self, job: Job) -> anyhow::Result<NativeCameraFrame> {
+    fn render(&mut self, job: Job) -> anyhow::Result<AvatarFrame> {
         let input = job
             .frame
             .sample_buf
             .image_buf()
             .context("Camera frame has no image")?;
-        let now = Instant::now();
-        let pts = job.frame.sample_buf.pts().as_secs();
-        let dt = self
-            .last_frame
-            .replace((now, pts))
-            .map_or(1. / 30., |(last, previous_pts)| {
-                let capture_interval = pts - previous_pts;
-                if capture_interval.is_finite() && capture_interval > 0. {
-                    capture_interval
-                } else {
-                    now.saturating_duration_since(last).as_secs_f64()
-                }
-            });
-        self.frame_clock += dt.max(0.001);
-        if self
-            .last_tracking
-            .is_none_or(|last| self.frame_clock - last >= 0.025)
-        {
-            self.last_tracking = Some(self.frame_clock);
-            match self.track(input) {
-                Ok(Some(mut pose)) => {
-                    if !self.tracking_active {
-                        tracing::info!("Cartoon camera face tracking active");
-                        self.tracking_active = true;
-                    }
-                    [pose.yaw, pose.pitch, pose.roll] = self.head_filter.update(
-                        [pose.yaw, pose.pitch, pose.roll],
-                        [self.pose.yaw, self.pose.pitch, self.pose.roll],
-                        self.frame_clock,
-                    );
-                    self.target = pose;
-                    self.last_face = Some(now);
-                }
-                Ok(None) => {}
-                Err(error) => tracing::debug!("{error:#}"),
-            }
+        if self.animator.advance(job.frame.sample_buf.pts().as_secs()) {
+            let observation = self.track(input);
+            self.animator.observe(observation);
         }
-        let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
-        let missing = self.last_face.map_or(f32::INFINITY, |last| {
-            now.saturating_duration_since(last).as_secs_f32()
-        });
-        let mut target = self.target;
-        if missing > 0.09 {
-            target.mouth = 0.;
-            target.mouth_width = 0.;
-        }
-        if missing > 0.24 {
-            if self.tracking_active {
-                tracing::info!("Cartoon camera holding neutral pose without a tracked face");
-                self.tracking_active = false;
-            }
-            let weight = 1. - ((missing - 0.24) / 0.42).clamp(0., 1.);
-            target.yaw *= weight;
-            target.pitch *= weight;
-            target.roll *= weight;
-            let blink = ((elapsed % 4.3 - 0.13).abs() / 0.075).clamp(0., 1.);
-            target.left_eye = blink;
-            target.right_eye = blink;
-        }
-        self.pose.approach(target, dt.clamp(0.001, 0.1) as f32);
-        self.portrait.draw(job.kind, self.pose, elapsed, job.split);
         let width = input.width();
         let height = input.height();
-        let small_width = (640. * width as f32 / height as f32)
-            .round()
-            .clamp(1., 2560.) as u32;
-        let mut canvas =
-            tiny_skia::Pixmap::new(small_width, 640).context("Invalid camera dimensions")?;
-        let color = self
-            .portrait
-            .pixels
-            .pixel(0, 0)
-            .context("Missing portrait")?
-            .demultiply();
-        canvas.fill(tiny_skia::Color::from_rgba8(
-            color.red(),
-            color.green(),
-            color.blue(),
-            255,
-        ));
-        canvas.draw_pixmap(
-            0,
-            0,
-            self.portrait.pixels.as_ref(),
-            &tiny_skia::PixmapPaint::default(),
-            tiny_skia::Transform::from_translate((small_width as f32 - 640.) / 2., 0.),
-            None,
-        );
-        let mut bgra = pixel_buffer(small_width as usize, 640, cv::PixelFormat::_32_BGRA)?;
+        let canvas = self.animator.draw(job.kind, job.split, width, height)?;
+        let canvas_width = canvas.width() as usize;
+        let canvas_height = CANVAS_HEIGHT as usize;
+        let mut bgra = pixel_buffer(canvas_width, canvas_height, cv::PixelFormat::_32_BGRA)?;
         unsafe {
             bgra.lock_base_addr(cv::pixel_buffer::LockFlags::DEFAULT)
                 .result()
@@ -343,10 +190,10 @@ impl Renderer {
             }
             anyhow::bail!("Avatar buffer is not addressable");
         }
-        let pixels = unsafe { std::slice::from_raw_parts_mut(address, stride * 640) };
+        let pixels = unsafe { std::slice::from_raw_parts_mut(address, stride * canvas_height) };
         for (row, rgba) in pixels
             .chunks_mut(stride)
-            .zip(canvas.data().chunks_exact(small_width as usize * 4))
+            .zip(canvas.data().chunks_exact(canvas_width * 4))
         {
             for (to, from) in row.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
                 to.copy_from_slice(&[from[2], from[1], from[0], 255]);
@@ -368,9 +215,16 @@ impl Renderer {
         let sample_buf =
             cm::SampleBuf::with_image_buf(&output, true, None, std::ptr::null(), &desc, &timing)
                 .map_err(|e| anyhow!("{e:?}"))?;
-        Ok(NativeCameraFrame {
-            sample_buf,
-            timestamp: job.frame.timestamp,
+        let ffmpeg = job
+            .ffmpeg
+            .then(|| cap_camera_ffmpeg::sample_buf_as_ffmpeg(&sample_buf).ok())
+            .flatten();
+        Ok(AvatarFrame {
+            native: NativeCameraFrame {
+                sample_buf,
+                timestamp: job.frame.timestamp,
+            },
+            ffmpeg,
         })
     }
 }
@@ -395,6 +249,65 @@ fn pixel_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    fn bgra_buffer(image: &image::RgbImage) -> arc::R<cv::PixelBuf> {
+        let (width, height) = (image.width() as usize, image.height() as usize);
+        let mut buffer = pixel_buffer(width, height, cv::PixelFormat::_32_BGRA).unwrap();
+        unsafe {
+            buffer
+                .lock_base_addr(cv::pixel_buffer::LockFlags::DEFAULT)
+                .result()
+                .unwrap();
+            let stride = CVPixelBufferGetBytesPerRow(&buffer);
+            let data = std::slice::from_raw_parts_mut(
+                CVPixelBufferGetBaseAddress(&buffer),
+                stride * height,
+            );
+            for (row, pixels) in data
+                .chunks_mut(stride)
+                .zip(image.as_raw().chunks_exact(width * 3))
+            {
+                for (to, from) in row.chunks_exact_mut(4).zip(pixels.chunks_exact(3)) {
+                    to.copy_from_slice(&[from[2], from[1], from[0], 255]);
+                }
+            }
+            buffer
+                .unlock_lock_base_addr(cv::pixel_buffer::LockFlags::DEFAULT)
+                .result()
+                .unwrap();
+        }
+        buffer
+    }
+
+    #[test]
+    fn vision_reports_head_angles_for_a_tilted_face() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../apps/desktop-gpui/assets/personas/hanfu/blazer-smile.webp"
+        );
+        let upright = image::open(path).unwrap().to_rgb8();
+        let (sin, cos) = 0.35_f32.sin_cos();
+        let (cx, cy) = (upright.width() as f32 / 2., upright.height() as f32 / 2.);
+        let tilted = image::RgbImage::from_fn(upright.width(), upright.height(), |x, y| {
+            let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+            let (sx, sy) = (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+            if sx >= 0. && sy >= 0. && sx < upright.width() as f32 && sy < upright.height() as f32 {
+                *upright.get_pixel(sx as u32, sy as u32)
+            } else {
+                image::Rgb([255, 255, 255])
+            }
+        });
+        let mut renderer = Renderer::new().unwrap();
+        let level = renderer.track(&bgra_buffer(&upright)).unwrap().unwrap();
+        let turned = renderer.track(&bgra_buffer(&tilted)).unwrap().unwrap();
+        assert!(level.pitch.is_some());
+        assert!(level.roll.unwrap().abs() < 0.3, "{level:?}");
+        assert!(
+            (turned.roll.unwrap() - level.roll.unwrap()).abs() > 0.2,
+            "{level:?} {turned:?}"
+        );
+    }
 
     #[tokio::test]
     async fn camera_pixels_are_replaced_before_delivery_and_keep_timing() {
@@ -431,13 +344,14 @@ mod tests {
         let worker = AvatarWorker::new().unwrap();
         for kind in AvatarKind::ALL.into_iter().skip(1) {
             let result = worker
-                .render(frame.clone(), kind, kind.uses_illustration())
+                .render(frame.clone(), kind, kind.uses_illustration(), true)
                 .await
                 .unwrap();
-            assert_eq!(result.sample_buf.pts(), frame.sample_buf.pts());
-            assert_eq!(result.sample_buf.image_buf().unwrap().width(), 640);
-            assert_eq!(result.sample_buf.image_buf().unwrap().height(), 360);
-            let ffmpeg = cap_camera_ffmpeg::sample_buf_as_ffmpeg(&result.sample_buf).unwrap();
+            let native = &result.native.sample_buf;
+            assert_eq!(native.pts(), frame.sample_buf.pts());
+            assert_eq!(native.image_buf().unwrap().width(), 640);
+            assert_eq!(native.image_buf().unwrap().height(), 360);
+            let ffmpeg = result.ffmpeg.unwrap();
             assert!(
                 !ffmpeg
                     .data(0)

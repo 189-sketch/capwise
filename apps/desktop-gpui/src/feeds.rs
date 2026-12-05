@@ -459,6 +459,8 @@ struct CameraPreviewWorkerConfig {
     mirrored: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
     blur: Arc<AtomicU8>,
+    #[cfg(windows)]
+    avatar: Arc<cap_recording::avatar::AvatarControl>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -470,6 +472,8 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
         mirrored,
         active,
         blur,
+        #[cfg(windows)]
+        avatar,
     } = config;
     let mut scaler = None;
     let mut processor = None;
@@ -552,6 +556,12 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
             frame = newer;
         }
         let requested_blur = blur.load(Ordering::Relaxed);
+        #[cfg(windows)]
+        let requested_blur = if avatar.kind() == cap_recording::avatar::AvatarKind::Camera {
+            requested_blur
+        } else {
+            0
+        };
         let requested_mirror = mirrored.load(Ordering::Relaxed);
         #[cfg(target_os = "linux")]
         let (requested_blur, requested_mirror) = if let Some(recording) = &recording {
@@ -730,7 +740,7 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
 }
 
 pub struct Feeds {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     avatar: Arc<cap_recording::avatar::AvatarControl>,
     camera_actor: Option<ActorRef<CameraFeed>>,
     camera_preview_sender: Option<flume::Sender<PreviewCameraFrame>>,
@@ -844,7 +854,7 @@ impl MicLevel {
 }
 
 impl Feeds {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub fn set_avatar(&mut self, kind: cap_recording::avatar::AvatarKind, cx: &mut Context<Self>) {
         self.avatar.set(kind);
         let avatar = self.avatar.clone();
@@ -871,14 +881,14 @@ impl Feeds {
         let mic_level = cx.new(|_| MicLevel {
             levels: MeterLevels::SILENT,
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let avatar = {
             let control = Arc::new(cap_recording::avatar::AvatarControl::default());
             control.set(crate::store::load().camera_avatar);
             control
         };
         let feeds = cx.new(|_| Self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             avatar,
             camera_actor: None,
             camera_preview_sender: None,
@@ -1459,9 +1469,9 @@ impl Feeds {
         // spawn panics (unwind across the objc frame aborts the process).
         let actor = actor.unwrap_or_else(|| {
             let _runtime = gpui_tokio::Tokio::handle(cx).enter();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             let feed = CameraFeed::default().with_avatar_control(self.avatar.clone());
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", windows)))]
             let feed = CameraFeed::default();
             CameraFeed::spawn(feed)
         });
@@ -1491,6 +1501,8 @@ impl Feeds {
             let mirrored = self.camera_preview_mirrored.clone();
             let active = self.camera_preview_active.clone();
             let blur = self.camera_preview_blur.clone();
+            #[cfg(windows)]
+            let avatar = self.avatar.clone();
             if let Err(error) = std::thread::Builder::new()
                 .name("camera-preview".into())
                 .stack_size(crate::MEDIA_THREAD_STACK_SIZE)
@@ -1502,6 +1514,8 @@ impl Feeds {
                         mirrored,
                         active,
                         blur,
+                        #[cfg(windows)]
+                        avatar,
                     });
                 })
             {

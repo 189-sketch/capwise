@@ -1591,6 +1591,7 @@ dependencies = [
  "blake3",
  "cap-audio",
  "cap-camera",
+ "cap-camera-effects",
  "cap-camera-ffmpeg",
  "cap-camera-windows",
  "cap-cursor-capture",

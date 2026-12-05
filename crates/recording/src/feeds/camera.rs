@@ -45,9 +45,9 @@ fn camera_capture_lifecycle_guard() -> std::sync::MutexGuard<'static, ()> {
 
 #[derive(Actor)]
 pub struct CameraFeed {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     avatar: Arc<crate::avatar::AvatarControl>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     avatar_worker: Option<crate::avatar::AvatarWorker>,
     setup_slots: Arc<tokio::sync::Semaphore>,
     setup_cancel: tokio_util::sync::CancellationToken,
@@ -71,7 +71,7 @@ pub struct CameraFeed {
 /// capture thread and must never wait for the feed.
 #[derive(Debug, Default)]
 pub struct NativeCameraIngress {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     avatar: Arc<crate::avatar::AvatarControl>,
     senders: std::sync::atomic::AtomicUsize,
     mailbox_full: std::sync::atomic::AtomicU64,
@@ -302,9 +302,9 @@ impl Default for CameraFeed {
     fn default() -> Self {
         let setup_cancel = tokio_util::sync::CancellationToken::new();
         Self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             avatar: Arc::new(crate::avatar::AvatarControl::default()),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             avatar_worker: None,
             setup_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CAMERA_SETUPS)),
             _cancel_setup: setup_cancel.clone().drop_guard(),
@@ -330,7 +330,7 @@ impl Default for CameraFeed {
 }
 
 impl CameraFeed {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub fn with_avatar_control(mut self, control: Arc<crate::avatar::AvatarControl>) -> Self {
         self.native_ingress = Arc::new(NativeCameraIngress {
             avatar: control.clone(),
@@ -1281,10 +1281,12 @@ async fn setup_camera(
                 cap_timestamp::PerformanceCounterTimestamp::new(frame.native().perf_counter),
             );
 
-            if native_ingress
-                .senders
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0
+            let avatar = native_ingress.avatar.kind() != crate::avatar::AvatarKind::Camera;
+            if (avatar
+                || native_ingress
+                    .senders
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0)
                 && let Ok(bytes) = frame.native().bytes()
             {
                 use cap_mediafoundation_utils::IMFMediaBufferExt;
@@ -1326,7 +1328,7 @@ async fn setup_camera(
             // converted to derive VideoInfo; afterwards skip the full-frame
             // copy entirely when nothing consumes ffmpeg frames.
             if ready_signal.is_none()
-                && ffmpeg_sender_count.load(std::sync::atomic::Ordering::Acquire) == 0
+                && (avatar || ffmpeg_sender_count.load(std::sync::atomic::Ordering::Acquire) == 0)
             {
                 return;
             }
@@ -1848,7 +1850,7 @@ impl Message<NewFrame> for CameraFeed {
     type Reply = ();
 
     async fn handle(&mut self, msg: NewFrame, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if self.avatar.kind() != crate::avatar::AvatarKind::Camera {
             return;
         }
@@ -1895,7 +1897,7 @@ impl Message<NewNativeFrame> for CameraFeed {
         {
             attached.last_frame_at = Some(std::time::Instant::now());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let msg = {
             let snapshot = self.avatar.snapshot();
             let kind = crate::avatar::AvatarControl::kind_at(snapshot);
@@ -1917,6 +1919,7 @@ impl Message<NewNativeFrame> for CameraFeed {
                         msg.0,
                         kind,
                         crate::avatar::AvatarControl::split_at(snapshot),
+                        !self.senders.is_empty(),
                     )
                     .await
                 {
@@ -1930,14 +1933,12 @@ impl Message<NewNativeFrame> for CameraFeed {
                 if self.avatar.snapshot() != snapshot {
                     return;
                 }
-                if !self.senders.is_empty()
-                    && let Ok(inner) = cap_camera_ffmpeg::sample_buf_as_ffmpeg(&frame.sample_buf)
-                {
+                if let Some(inner) = frame.ffmpeg {
                     send_frame_to_camera_senders(
                         &mut self.senders,
                         FFmpegVideoFrame {
                             inner,
-                            timestamp: frame.timestamp,
+                            timestamp: frame.native.timestamp,
                         },
                         0,
                         "Avatar",
@@ -1949,7 +1950,7 @@ impl Message<NewNativeFrame> for CameraFeed {
                 }
                 self.ffmpeg_sender_count
                     .store(self.senders.len(), std::sync::atomic::Ordering::Release);
-                NewNativeFrame(frame)
+                NewNativeFrame(frame.native)
             } else {
                 self.avatar_worker = None;
                 msg
