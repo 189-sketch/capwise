@@ -2909,9 +2909,9 @@ impl CameraWindow {
             #[cfg(any(target_os = "macos", windows))]
             {
                 Feeds::global(cx).update(cx, |feeds, cx| feeds.set_avatar(kind, cx));
-                self.convert_rebuilds += 1;
                 #[cfg(target_os = "macos")]
                 {
+                    self.convert_rebuilds += 1;
                     self.blur = None;
                 }
                 self.preview.update(cx, |preview, cx| {
