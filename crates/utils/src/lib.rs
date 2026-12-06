@@ -26,7 +26,7 @@ pub mod operation_diagnostics;
 pub mod process;
 #[cfg(feature = "speech")]
 pub mod speech;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod windows_credentials;
 
 /// Wrapper around tokio::spawn that inherits the current tracing subscriber and span.
