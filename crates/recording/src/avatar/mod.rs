@@ -1,26 +1,44 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(any(target_os = "macos", windows, test))]
+mod animator;
+#[cfg(any(target_os = "macos", windows, test))]
+mod cat;
+#[cfg(any(target_os = "macos", windows, test))]
+mod face;
+#[cfg(any(target_os = "macos", windows, test))]
+mod idle_body;
+#[cfg(any(target_os = "macos", windows, test))]
+mod illustrated;
+#[cfg(any(target_os = "macos", windows, test))]
+mod layers;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", windows, test))]
+mod motion;
+#[cfg(any(target_os = "macos", windows, test))]
+mod paint;
+#[cfg(any(target_os = "macos", windows, test))]
+mod tracking;
+#[cfg(any(target_os = "macos", windows, test))]
+mod views;
+#[cfg(windows)]
+mod win;
+
 #[cfg(target_os = "macos")]
 pub(crate) use macos::AvatarWorker;
-#[cfg(any(target_os = "macos", test))]
-mod cat;
-#[cfg(any(target_os = "macos", test))]
-mod idle_body;
-#[cfg(any(target_os = "macos", test))]
-mod illustrated;
-#[cfg(any(target_os = "macos", test))]
-mod layers;
-#[cfg(any(target_os = "macos", test))]
-mod motion;
-#[cfg(any(target_os = "macos", test))]
-mod paint;
-#[cfg(any(target_os = "macos", test))]
-mod tracking;
-#[cfg(any(target_os = "macos", test))]
-mod views;
+#[cfg(windows)]
+pub(crate) use win::AvatarWorker;
+
+/// Whether this build can replace the camera with a character.
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) struct AvatarFrame {
+    pub native: crate::output_pipeline::NativeCameraFrame,
+    pub ffmpeg: Option<ffmpeg::frame::Video>,
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,7 +120,7 @@ impl AvatarControl {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pose {
     pub yaw: f32,
@@ -115,7 +133,7 @@ pub(crate) struct Pose {
     pub smile: f32,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 impl Default for Pose {
     fn default() -> Self {
         Self {
@@ -131,7 +149,7 @@ impl Default for Pose {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 impl Pose {
     pub fn approach(&mut self, next: Self, dt: f32) {
         fn blend(current: &mut f32, target: f32, hz: f32, dt: f32) {

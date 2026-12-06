@@ -9,6 +9,8 @@ mod macos_fragmented_m4s;
 mod macos_frame_convert;
 #[cfg(any(windows, test))]
 mod mjpeg;
+#[cfg(windows)]
+pub(crate) use mjpeg::MjpegDecoder;
 #[cfg(target_os = "macos")]
 mod oop_fragmented_m4s;
 pub mod oop_muxer;
@@ -44,6 +46,8 @@ pub use macos::*;
 
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+pub(crate) use win::camera_frame_to_ffmpeg;
 #[cfg(windows)]
 pub use win::*;
 

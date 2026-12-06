@@ -249,7 +249,9 @@ fn normalized_size(state: &CameraWindowState) -> f32 {
     (clamp_size(state.size) - CAMERA_MIN_SIZE) / (CAMERA_MAX_SIZE - CAMERA_MIN_SIZE)
 }
 
-const TOOLBAR_MOST_BUTTONS: usize = if cfg!(target_os = "macos") { 7 } else { 5 };
+const AVATAR_BUTTONS: usize = cap_recording::avatar::SUPPORTED as usize;
+const TOOLBAR_MOST_BUTTONS: usize =
+    5 + AVATAR_BUTTONS + if cfg!(target_os = "macos") { 1 } else { 0 };
 const TOOLBAR_ICON_SIZE: f32 = 22.;
 const TOOLBAR_BUTTON_PADDING: f32 = 8.;
 const TOOLBAR_SPACING: f32 = 4.;
@@ -2904,20 +2906,30 @@ impl CameraWindow {
                 self.mutate_state(window, cx, |state| state.shape = CameraShape::Round);
             }
             clear_parked_camera_preview(cx);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             {
                 Feeds::global(cx).update(cx, |feeds, cx| feeds.set_avatar(kind, cx));
-                self.convert_rebuilds += 1;
-                self.blur = None;
+                #[cfg(target_os = "macos")]
+                {
+                    self.convert_rebuilds += 1;
+                    self.blur = None;
+                }
                 self.preview.update(cx, |preview, cx| {
-                    preview.latest_frame = None;
+                    #[cfg(target_os = "macos")]
+                    {
+                        preview.latest_frame = None;
+                        if let Some(image) = preview.painted_cutout_frame.take() {
+                            let _ = window.drop_image(image);
+                        }
+                        if let Some(image) = preview.cutout_frame.take() {
+                            let _ = window.drop_image(image);
+                        }
+                    }
+                    #[cfg(windows)]
+                    if let Some(image) = preview.latest_frame.take() {
+                        let _ = window.drop_image(image);
+                    }
                     if let Some(image) = preview.retained.take() {
-                        let _ = window.drop_image(image);
-                    }
-                    if let Some(image) = preview.painted_cutout_frame.take() {
-                        let _ = window.drop_image(image);
-                    }
-                    if let Some(image) = preview.cutout_frame.take() {
                         let _ = window.drop_image(image);
                     }
                     preview.frame_dims = None;
@@ -3158,7 +3170,7 @@ impl CameraWindow {
                     // Preview-only, like both Tauri paths (the WGSL UV flip /
                     // the legacy `scaleX(-1)`); the recorded camera track is
                     // never mirrored by either app.
-                    .when(cfg!(target_os = "macos") && idle, |toolbar| {
+                    .when(cap_recording::avatar::SUPPORTED && idle, |toolbar| {
                         toolbar.child(self.toolbar_button(
                             "avatar",
                             "icons/smile.svg",
@@ -3184,26 +3196,23 @@ impl CameraWindow {
                             },
                         ))
                     })
+                    .when(buttons >= 4 + AVATAR_BUTTONS, |this| {
+                        this.child(self.toolbar_button(
+                            "mirror",
+                            "icons/arrows.svg",
+                            self.state.mirrored && !mirror_failed,
+                            scale,
+                            mirror_failed.then_some("!"),
+                            cx,
+                            |this, window, cx| {
+                                this.mutate_state(window, cx, |state| {
+                                    state.mirrored = !state.mirrored;
+                                })
+                            },
+                        ))
+                    })
                     .when(
-                        buttons >= if cfg!(target_os = "macos") { 5 } else { 4 },
-                        |this| {
-                            this.child(self.toolbar_button(
-                                "mirror",
-                                "icons/arrows.svg",
-                                self.state.mirrored && !mirror_failed,
-                                scale,
-                                mirror_failed.then_some("!"),
-                                cx,
-                                |this, window, cx| {
-                                    this.mutate_state(window, cx, |state| {
-                                        state.mirrored = !state.mirrored;
-                                    })
-                                },
-                            ))
-                        },
-                    )
-                    .when(
-                        buttons >= (if cfg!(target_os = "macos") { 6 } else { 5 })
+                        buttons >= 5 + AVATAR_BUTTONS
                             && self.avatar == cap_recording::avatar::AvatarKind::Camera,
                         |this| {
                             this.child(self.toolbar_button(

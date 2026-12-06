@@ -1,4 +1,6 @@
 mod blur_pipeline;
+#[cfg(any(feature = "face-mesh", test))]
+mod face_mesh;
 #[cfg(test)]
 mod gpu_tests;
 mod mask_refinement;
@@ -19,6 +21,8 @@ use mask_refinement::smooth_mask_value;
 use matte::{MattePipeline, MatteTextures};
 use segmentation::SegmentationModel;
 
+#[cfg(any(feature = "face-mesh", test))]
+pub use face_mesh::{FACE_MESH_POINTS, FaceMesh, FaceMeshPoints, RgbFrame};
 pub use skin_smooth::{DEFAULT_SKIN_SMOOTHING, SkinSmoother};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
